@@ -27,7 +27,7 @@ from .models import StrictModel, ExecutionContext
 from . import executions
 from .storage import atomic, now
 from .private_data import transform
-from .security import sensitive, redact, safe_text
+from .security import sensitive, redact
 from .network import check_ip
 from .sql_policy import parse_statement, selected_statement, quote
 
@@ -365,18 +365,22 @@ class SQLWorkspace:
         code=exc.args[0] if isinstance(exc,pymysql.Error) and exc.args else None
         return ValueError(label+('（MySQL '+str(code)+'）' if code else '')+'：'+detail)
 
-    def materialize(self,c,password):
+    def materialize(self,c):
         columns=[d[0] for d in c.description or []];rows=[];size=0;truncated=False
         while True:
             row=c.fetchone()
             if row is None:break
             if len(rows)>=500:truncated=True;break
             values=[]
-            for key,value in zip(columns,row):
-                if sensitive(key):value='[REDACTED]'
-                elif isinstance(value,bytes):value='0x'+value[:4096].hex()+('…' if len(value)>4096 else '')
+            # Preserve database contents and formatting, including columns
+            # named password/token. Evidence is encrypted by persist().
+            for value in row:
+                if isinstance(value,bytes):
+                    if len(value)>4096:truncated=True
+                    value='0x'+value[:4096].hex()+('…' if len(value)>4096 else '')
                 elif value is not None and not isinstance(value,(str,int,float,bool)):value=str(value)
-                if isinstance(value,str):value=safe_text(value,[password]);value=value[:65536]+('…' if len(value)>65536 else '')
+                if isinstance(value,str) and len(value)>65536:
+                    value=value[:65536]+'…';truncated=True
                 values.append(value)
             size+=len(json.dumps(values,ensure_ascii=False).encode())
             if size>2*1024*1024:truncated=True;break
@@ -459,7 +463,7 @@ class SQLWorkspace:
             else:
                 with conn.cursor() as c:
                     c.execute('START TRANSACTION READ ONLY')
-                    c.execute(j['sql']);columns,rows,truncated=self.materialize(c,password)
+                    c.execute(j['sql']);columns,rows,truncated=self.materialize(c)
                     if truncated:
                         c._result.unbuffered_active=False
                         self.drop(e)

@@ -48,7 +48,7 @@ def test_sql_wire_read_explain_and_api_isolation(client,mysql):
     assert cache['databases']==['lab'] and cache['tables']['lab'][0]['name']=='records'
     j=wait(client,start(client,p,'SELECT id,name,password FROM records WHERE id<3'))
     assert j['state']=='completed',j
-    assert len(j['rows'])==2 and j['rows'][0][2]=='[REDACTED]'
+    assert len(j['rows'])==2 and j['rows'][0][2]=='fixture-sensitive-value'
     plan=wait(client,start(client,p,'SELECT * FROM records WHERE id=1',explain=True))
     assert plan['state']=='completed' and 'select_type' in plan['columns']
     assert client.post('/api/sql/jobs',json={'connection_id':p['id'],'database':'lab','sql':'UPDATE records SET name=\'x\' WHERE id=1'}).status_code==400
@@ -271,4 +271,42 @@ def test_export_saved_results_csv_json_auth_and_no_requery(client,mysql):
     limited=wait(client,start(client,p,'SELECT id,password FROM records'))
     exported=client.get('/api/sql/jobs/'+limited['id']+'/export',params={'format':'json'}).json()
     assert exported['truncated'] is True and len(exported['rows'])==500
-    assert exported['rows'][0][1]=='[REDACTED]'
+    assert exported['rows'][0][1]=='fixture-sensitive-value'
+
+
+
+def test_query_values_preserved_in_api_encrypted_history_and_exports(client,mysql):
+    p=profile(client,mysql)
+    payload='{ "token": "fixture-json-token", "password": "fixture-password" }'
+    j=wait(client,start(client,p,"SELECT 'fixture-password' AS password, 'fixture-token' AS token, '"+payload+"' AS payload"))
+    expected=['fixture-password','fixture-token',payload]
+    assert j['state']=='completed',j
+    assert j['rows']==[expected]
+    assert not j['truncated']
+    manager=client.app.state.sql_workspace
+    # Drop the in-memory job so retrieval must read the DPAPI-protected evidence.
+    manager.jobs.pop(j['id'],None)
+    stored=client.get('/api/sql/jobs/'+j['id']).json()
+    assert stored['rows']==[expected]
+    raw=(manager.root/'runs'/j['id']/'record.json').read_text(encoding='utf-8')
+    assert 'fixture-json-token' not in raw
+    before=len(mysql.statements)
+    exported=client.get('/api/sql/jobs/'+j['id']+'/export',params={'format':'json'}).json()
+    assert exported['rows']==[expected]
+    import csv,io
+    response=client.get('/api/sql/jobs/'+j['id']+'/export',params={'format':'csv'})
+    rows=list(csv.reader(io.StringIO(response.content.decode('utf-8-sig'))))
+    assert rows[1]==expected
+    assert len(mysql.statements)==before
+    assert client.get('/api/sql/jobs/'+j['id'],headers={'Authorization':''}).status_code==401
+
+
+def test_large_query_cell_reports_truncation(client,mysql):
+    from types import SimpleNamespace
+    p=profile(client,mysql)
+    manager=client.app.state.sql_workspace
+    for value in ['x'*65537,b'x'*4097]:
+        rows=iter([(value,),None])
+        cursor=SimpleNamespace(description=[('value',)],fetchone=lambda:next(rows))
+        columns,result,truncated=manager.materialize(cursor)
+        assert columns==['value'] and len(result)==1 and truncated
